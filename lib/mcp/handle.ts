@@ -8,7 +8,7 @@ import { ensureMongoAlive, getMongo } from '@/lib/mongodb'
 const INSTRUCTIONS = `You are connected to GELOS OS, the staff sales platform.
 Amounts are Ghana cedis (GHS). Every tool is read-only.
 Call whoami if you are unsure which sections this person can see.
-DTC is direct-to-consumer. Retail is field sales and B2B outlets. Sell-in is expense tracking.
+DTC is direct-to-consumer. Retail is field sales and B2B outlets. Sell-in has two tools: get_sell_in_lines for shipment lines, and get_sell_in_expenses for costs. get_sell_in_expenses includes every month's totals; pass month (YYYY-MM) for that month's rows and budgets.
 Use only numbers returned by tools. If a tool is not available, this user cannot see that section.`
 
 export async function handleMcpRequest(request: Request): Promise<Response> {

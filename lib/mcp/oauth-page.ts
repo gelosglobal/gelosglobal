@@ -5,7 +5,7 @@ const SECTION_COPY: Record<AppSection, string> = {
   master: 'Master admin',
   dtc: 'DTC orders, inventory, and finance',
   retail: 'Retail outlets, invoices, visits, and targets',
-  'sell-in': 'Sell-in expenses',
+  'sell-in': 'Sell-in lines and expenses',
 }
 
 function page(title: string, body: string): string {

@@ -1,8 +1,8 @@
 import { auth, ensureAuthMongo } from '@/lib/auth'
-import { nominatimSearchFirst } from '@/lib/nominatim-geocode'
+import { geocodeInGhana } from '@/lib/nominatim-geocode'
 import {
   buildAroundQuery,
-  OVERPASS_INTERPRETER,
+  OVERPASS_INTERPRETERS,
   OVERPASS_USER_AGENT,
   parseOverpassElements,
   type OverpassScanCategory,
@@ -57,6 +57,35 @@ async function requireSession() {
   })
 }
 
+async function fetchOverpass(overpassQl: string): Promise<Response | null> {
+  const body = new URLSearchParams({ data: overpassQl }).toString()
+  let last: Response | null = null
+
+  for (const url of OVERPASS_INTERPRETERS) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': OVERPASS_USER_AGENT,
+          Accept: 'application/json',
+        },
+        body,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(22_000),
+      })
+      if (res.ok) return res
+      last = res
+      if (res.status !== 429 && res.status < 500) return res
+      void res.body?.cancel()
+    } catch {
+      last = null
+    }
+  }
+
+  return last
+}
+
 export async function POST(request: Request) {
   const session = await requireSession()
   if (!session) {
@@ -88,18 +117,21 @@ export async function POST(request: Request) {
     lon = d.longitude
   } else {
     const q = d.locationQuery!.trim()
-    const geo = await nominatimSearchFirst(
-      q.toLowerCase().includes('ghana') ? q : `${q}, Ghana`,
-    )
-    if (!geo) {
+    const geo = await geocodeInGhana(q)
+    if (!geo.ok) {
+      const unavailable = geo.reason === 'unavailable'
       return NextResponse.json(
-        { error: 'Could not geocode that location' },
-        { status: 404 },
+        {
+          error: unavailable
+            ? 'Geocoder is busy. Try that area again in a moment.'
+            : 'Could not geocode that location',
+        },
+        { status: unavailable ? 503 : 404 },
       )
     }
-    lat = geo.lat
-    lon = geo.lon
-    geocodedLabel = geo.label
+    lat = geo.hit.lat
+    lon = geo.hit.lon
+    geocodedLabel = geo.hit.label
   }
 
   const overpassQl = buildAroundQuery(
@@ -109,19 +141,8 @@ export async function POST(request: Request) {
     d.categories as OverpassScanCategory[],
   )
 
-  let res: Response
-  try {
-    res = await fetch(OVERPASS_INTERPRETER, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': OVERPASS_USER_AGENT,
-        Accept: 'application/json',
-      },
-      body: new URLSearchParams({ data: overpassQl }).toString(),
-      next: { revalidate: 0 },
-    })
-  } catch {
+  const res = await fetchOverpass(overpassQl)
+  if (!res) {
     return NextResponse.json(
       { error: 'Overpass request failed' },
       { status: 502 },

@@ -171,8 +171,14 @@ export function OutletScoutMapView() {
         toast.error('Session expired. Sign in again.')
         return
       }
-      if (res.status === 404) {
-        toast.error('Could not geocode that location')
+      if (res.status === 404 || res.status === 503) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string }
+        toast.error(
+          err.error ??
+            (res.status === 404
+              ? 'Could not geocode that location'
+              : 'Geocoder is busy. Try that area again in a moment.'),
+        )
         return
       }
       if (!res.ok) {

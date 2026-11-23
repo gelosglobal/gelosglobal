@@ -1,5 +1,5 @@
 import { auth, ensureAuthMongo } from '@/lib/auth'
-import { nominatimSearchFirst } from '@/lib/nominatim-geocode'
+import { geocodeInGhana } from '@/lib/nominatim-geocode'
 import { headers } from 'next/headers'
 import { NextResponse } from 'next/server'
 
@@ -29,20 +29,18 @@ export async function GET(request: Request) {
     return NextResponse.json({ error: 'Query too long' }, { status: 400 })
   }
 
-  let result: Awaited<ReturnType<typeof nominatimSearchFirst>>
-  try {
-    result = await nominatimSearchFirst(q)
-  } catch {
-    return NextResponse.json({ error: 'Geocode request failed' }, { status: 502 })
-  }
-
-  if (!result) {
-    return NextResponse.json({ error: 'No results' }, { status: 404 })
+  const result = await geocodeInGhana(q)
+  if (!result.ok) {
+    const unavailable = result.reason === 'unavailable'
+    return NextResponse.json(
+      { error: unavailable ? 'Geocoder is busy. Try again in a moment.' : 'No results' },
+      { status: unavailable ? 503 : 404 },
+    )
   }
 
   return NextResponse.json({
-    lat: result.lat,
-    lon: result.lon,
-    label: result.label,
+    lat: result.hit.lat,
+    lon: result.hit.lon,
+    label: result.hit.label,
   })
 }

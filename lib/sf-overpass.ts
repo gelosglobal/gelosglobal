@@ -1,7 +1,13 @@
 export const OVERPASS_INTERPRETER = 'https://overpass-api.de/api/interpreter'
 
+/** Primary public instance, then a mirror. The primary often returns 502 or hangs. */
+export const OVERPASS_INTERPRETERS = [
+  OVERPASS_INTERPRETER,
+  'https://overpass.kumi.systems/api/interpreter',
+] as const
+
 export const OVERPASS_USER_AGENT =
-  'GelosOS/1.0 (Overpass scan; +https://github.com/)'
+  'GelosOS/1.0 (Overpass scan; +https://staffs.gelosglobal.com)'
 
 export type OverpassScanCategory =
   | 'pharmacy'

@@ -25,7 +25,15 @@ import {
   type SfVisitStatus,
 } from '@/lib/sf-shop-visits'
 import { computeSfTargetsMtdSummary, computeSfTargetsWithActuals } from '@/lib/sf-targets'
-import { listSellInExpensesForMonth, type SellInExpenseCategory } from '@/lib/sell-in-expenses'
+import { listAccountBudgets } from '@/lib/sell-in-expense-account-budgets'
+import { listSellInExpenseAccounts } from '@/lib/sell-in-expense-accounts'
+import {
+  listSellInExpenses,
+  listSellInExpensesForMonth,
+  type SellInExpenseCategory,
+  type SellInExpenseDoc,
+} from '@/lib/sell-in-expenses'
+import { listSfSellIn, type SfSellInStatus } from '@/lib/sf-sell-in'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { endOfDay, format, startOfDay, subDays } from 'date-fns'
 import type { Db } from 'mongodb'
@@ -72,6 +80,23 @@ function monthKey(month: string | undefined): string {
     throw new ToolInputError('month must be YYYY-MM.')
   }
   return value
+}
+
+function optionalMonthKey(month: string | undefined): string | null {
+  const value = month?.trim()
+  if (!value) return null
+  return monthKey(value)
+}
+
+function expenseMonth(row: SellInExpenseDoc): string | null {
+  const date = row.occurredAt instanceof Date ? row.occurredAt : new Date(row.occurredAt)
+  if (Number.isNaN(date.getTime())) return null
+  return format(date, 'yyyy-MM')
+}
+
+function expenseAmount(row: SellInExpenseDoc): number {
+  const amount = Number(row.amountGhs)
+  return Number.isFinite(amount) ? amount : 0
 }
 
 function iso(value: Date | string | null | undefined): string | null {
@@ -640,37 +665,172 @@ export function registerGelosTools(
 
   if (allow('sell-in')) {
     server.registerTool(
+      'get_sell_in_lines',
+      {
+        title: 'Sell-in lines',
+        description:
+          'Shipment sell-in lines from the Sell-in page: product, manufacturer, country, quantity, unit sell-in, unit cost, status, and ETA. Totals always cover every matching line. This is not shop-visit sell-in and not expenses. Amounts are GHS.',
+        inputSchema: {
+          status: z
+            .enum(['ordered', 'in_transit', 'arrived'])
+            .optional()
+            .describe('Filter by shipment status.'),
+          query: queryField('Match product, country, or manufacturer.'),
+          limit: limitField(100),
+        },
+        annotations: readOnly,
+      },
+      async ({ status, query, limit }) =>
+        run(async () => {
+          const rows = await listSfSellIn(db)
+          const matched = rows.filter((row) => {
+            if (status && row.status !== status) return false
+            return includesQuery(
+              query,
+              row.productName,
+              row.country,
+              row.manufacturerName,
+              row.manufacturer,
+            )
+          })
+          const counts: Record<SfSellInStatus, number> = {
+            ordered: 0,
+            in_transit: 0,
+            arrived: 0,
+          }
+          let quantity = 0
+          let sellInValueGhs = 0
+          let costValueGhs = 0
+          for (const row of matched) {
+            counts[row.status] += 1
+            const qty = Number(row.quantity) || 0
+            quantity += qty
+            sellInValueGhs += (Number(row.sellInGhs) || 0) * qty
+            costValueGhs += (Number(row.costPriceGhs) || 0) * qty
+          }
+          return {
+            currency: 'GHS',
+            count: matched.length,
+            counts,
+            quantity,
+            sellInValueGhs,
+            costValueGhs,
+            lines: matched.slice(0, clamp(limit, 50, 100)).map((row) => ({
+              occurredAt: iso(row.occurredAt),
+              productName: row.productName,
+              country: row.country,
+              manufacturerName: (row.manufacturerName ?? row.manufacturer ?? '').trim() || null,
+              quantity: Number(row.quantity) || 0,
+              unitSellInGhs: Number(row.sellInGhs) || 0,
+              unitCostGhs: Number(row.costPriceGhs) || 0,
+              lineSellInGhs: (Number(row.sellInGhs) || 0) * (Number(row.quantity) || 0),
+              status: row.status,
+              etaAt: iso(row.etaAt),
+            })),
+          }
+        }),
+    )
+
+    server.registerTool(
       'get_sell_in_expenses',
       {
         title: 'Sell-in expenses',
         description:
-          'Sell-in expenses for a month: total, totals by category, and recent rows. Month is YYYY-MM. Amounts are GHS.',
+          'Sell-in expenses from the Expenses page, with monthly totals, budgets, and rows. Always includes every month that has spend or a budget. Pass month as YYYY-MM to list that month. If month is omitted, rows are the most recent expenses across all months. Amounts are GHS.',
         inputSchema: {
-          month: z.string().trim().optional().describe('Month as YYYY-MM. Defaults to the current month.'),
-          limit: limitField(25),
+          month: z
+            .string()
+            .trim()
+            .optional()
+            .describe('Month as YYYY-MM. Omit to summarize every month and return the latest expenses.'),
+          limit: limitField(100),
         },
         annotations: readOnly,
       },
       async ({ month, limit }) =>
         run(async () => {
-          const key = monthKey(month)
-          const rows = await listSellInExpensesForMonth(db, key)
-          const byCategory: Record<string, number> = {}
-          for (const row of rows) {
-            const category = row.category as SellInExpenseCategory
-            byCategory[category] = (byCategory[category] ?? 0) + row.amountGhs
+          const key = optionalMonthKey(month)
+          const [allRows, accounts, budgets] = await Promise.all([
+            listSellInExpenses(db),
+            listSellInExpenseAccounts(db),
+            listAccountBudgets(db),
+          ])
+          const accountNames = new Map(accounts.map((account) => [account._id.toHexString(), account.name]))
+          const monthTotals = new Map<string, { count: number; spentGhs: number; budgetGhs: number }>()
+          const touch = (monthName: string) => {
+            const current = monthTotals.get(monthName) ?? { count: 0, spentGhs: 0, budgetGhs: 0 }
+            monthTotals.set(monthName, current)
+            return current
           }
+          for (const row of allRows) {
+            const rowMonth = expenseMonth(row)
+            if (!rowMonth) continue
+            const bucket = touch(rowMonth)
+            bucket.count += 1
+            bucket.spentGhs += expenseAmount(row)
+          }
+          for (const budget of budgets) {
+            if (!/^\d{4}-\d{2}$/.test(budget.month)) continue
+            touch(budget.month).budgetGhs += Number(budget.budgetGhs) || 0
+          }
+
+          const selected = key ? await listSellInExpensesForMonth(db, key) : allRows
+          const byCategory: Record<string, number> = {}
+          const spentByAccount = new Map<string, number>()
+          for (const row of selected) {
+            const category = (row.category || 'other') as SellInExpenseCategory
+            const amount = expenseAmount(row)
+            byCategory[category] = (byCategory[category] ?? 0) + amount
+            if (row.accountId) {
+              spentByAccount.set(row.accountId, (spentByAccount.get(row.accountId) ?? 0) + amount)
+            }
+          }
+          const budgetByAccount = new Map<string, number>()
+          if (key) {
+            for (const budget of budgets) {
+              if (budget.month !== key) continue
+              budgetByAccount.set(
+                budget.accountId,
+                (budgetByAccount.get(budget.accountId) ?? 0) + (Number(budget.budgetGhs) || 0),
+              )
+            }
+          }
+          const accountIds = new Set<string>([
+            ...spentByAccount.keys(),
+            ...(key ? budgetByAccount.keys() : []),
+          ])
+          const rowLimit = clamp(limit, 40, 100)
+          const listed = (key ? selected : [...selected]).slice(0, rowLimit)
+
           return {
+            currency: 'GHS',
             month: key,
-            count: rows.length,
-            totalGhs: rows.reduce((sum, row) => sum + row.amountGhs, 0),
-            byCategory,
-            expenses: rows.slice(0, clamp(limit, 15, 25)).map((row) => ({
+            allTime: {
+              count: allRows.length,
+              spentGhs: allRows.reduce((sum, row) => sum + expenseAmount(row), 0),
+            },
+            months: [...monthTotals.entries()]
+              .sort(([a], [b]) => a.localeCompare(b))
+              .map(([monthName, totals]) => ({ month: monthName, ...totals })),
+            selectedMonth: key
+              ? {
+                  count: selected.length,
+                  spentGhs: selected.reduce((sum, row) => sum + expenseAmount(row), 0),
+                  budgetGhs: [...budgetByAccount.values()].reduce((sum, value) => sum + value, 0),
+                  byCategory,
+                  byAccount: [...accountIds].map((accountId) => ({
+                    accountName: accountNames.get(accountId) ?? null,
+                    spentGhs: spentByAccount.get(accountId) ?? 0,
+                    budgetGhs: budgetByAccount.get(accountId) ?? 0,
+                  })),
+                }
+              : null,
+            expenses: listed.map((row) => ({
               occurredAt: iso(row.occurredAt),
-              amountGhs: row.amountGhs,
+              amountGhs: expenseAmount(row),
               category: row.category,
-              description: row.description.slice(0, 160),
-              accountName: row.accountName ?? null,
+              description: String(row.description ?? '').slice(0, 160),
+              accountName: row.accountName ?? accountNames.get(row.accountId) ?? null,
               status: row.status ?? null,
               paymentMethod: row.paymentMethod ?? null,
             })),

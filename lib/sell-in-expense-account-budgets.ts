@@ -93,3 +93,8 @@ export async function listAccountBudgetsForMonth(
   return rows.map((r) => r as SellInExpenseAccountBudgetDoc)
 }
 
+export async function listAccountBudgets(db: Db): Promise<SellInExpenseAccountBudgetDoc[]> {
+  const rows = await col(db).find({}).limit(5000).toArray()
+  return rows.map((r) => r as SellInExpenseAccountBudgetDoc)
+}
+
