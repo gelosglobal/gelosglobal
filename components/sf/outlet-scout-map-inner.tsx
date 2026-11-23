@@ -117,6 +117,17 @@ export function OutletScoutMapInner({
         >
           <Popup>
             <div className="min-w-[200px] space-y-1 text-sm">
+              {p.imageUrl ? (
+                <img
+                  src={p.imageUrl}
+                  alt={p.name ? `Photo of ${p.name}` : 'Place photo'}
+                  className="mb-1 h-28 w-full rounded-md object-cover"
+                  referrerPolicy="no-referrer"
+                  onError={(event) => {
+                    event.currentTarget.style.display = 'none'
+                  }}
+                />
+              ) : null}
               <p className="text-xs font-medium uppercase text-muted-foreground">
                 {SCAN_CATEGORY_LABELS[p.category]}
               </p>

@@ -72,7 +72,7 @@ async function fetchOverpass(overpassQl: string): Promise<Response | null> {
         },
         body,
         cache: 'no-store',
-        signal: AbortSignal.timeout(22_000),
+        signal: AbortSignal.timeout(16_000),
       })
       if (res.ok) return res
       last = res

@@ -1,8 +1,12 @@
-export const OVERPASS_INTERPRETER = 'https://overpass-api.de/api/interpreter'
+export const OVERPASS_INTERPRETER = 'https://overpass.openstreetmap.fr/api/interpreter'
 
-/** Primary public instance, then a mirror. The primary often returns 502 or hangs. */
+/**
+ * Public interpreters. The German and Kumi instances often accept the connection
+ * and then send nothing; the French instance currently answers the same query.
+ */
 export const OVERPASS_INTERPRETERS = [
   OVERPASS_INTERPRETER,
+  'https://overpass-api.de/api/interpreter',
   'https://overpass.kumi.systems/api/interpreter',
 ] as const
 
@@ -35,6 +39,8 @@ export type OverpassPoiJson = {
   category: OverpassScanCategory
   lat: number
   lon: number
+  /** Direct photo only when the OSM object has an image or Wikimedia file set. */
+  imageUrl: string | null
 }
 
 type OverpassElement = {
@@ -82,6 +88,38 @@ function pickName(tags: Record<string, string>): string | null {
   return t && t.length > 0 ? t.slice(0, 200) : null
 }
 
+function commonsFileUrl(file: string): string | null {
+  const name = file.replace(/^file:/i, '').trim()
+  if (!name || /[\\/?#]/.test(name)) return null
+  const encoded = encodeURIComponent(name.replace(/ /g, '_'))
+  return `https://commons.wikimedia.org/wiki/Special:FilePath/${encoded}?width=480`
+}
+
+/** Use only a photo the mapper attached. Skip categories and non-https links. */
+function pickImageUrl(tags: Record<string, string>): string | null {
+  const raw = (tags.image || tags['image:0'] || tags.wikimedia_commons || '').trim()
+  if (!raw || /^category:/i.test(raw)) return null
+  if (/^file:/i.test(raw)) return commonsFileUrl(raw)
+
+  const commonsPage = raw.match(/^https:\/\/commons\.wikimedia\.org\/wiki\/(File:[^?#]+)/i)
+  if (commonsPage) {
+    try {
+      return commonsFileUrl(decodeURIComponent(commonsPage[1]))
+    } catch {
+      return null
+    }
+  }
+
+  if (!/^https:\/\//i.test(raw)) return null
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'https:' || url.username || url.password) return null
+    return url.toString()
+  } catch {
+    return null
+  }
+}
+
 export function buildAroundQuery(
   lat: number,
   lon: number,
@@ -95,15 +133,14 @@ export function buildAroundQuery(
       lines.push(
         `node${pred}(around:${radiusMeters},${lat},${lon});`,
         `way${pred}(around:${radiusMeters},${lat},${lon});`,
-        `relation${pred}(around:${radiusMeters},${lat},${lon});`,
       )
     }
   }
-  return `[out:json][timeout:25];
+  return `[out:json][timeout:12];
 (
 ${lines.join('\n')}
 );
-out center;`
+out center ${MAX_RESULTS};`
 }
 
 const MAX_RESULTS = 250
@@ -155,6 +192,7 @@ export function parseOverpassElements(
       category,
       lat,
       lon,
+      imageUrl: pickImageUrl(tags),
     })
 
     if (out.length >= MAX_RESULTS) break
