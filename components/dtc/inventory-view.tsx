@@ -2,8 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
+import { endOfDay, format, startOfDay, startOfMonth, startOfWeek, subDays } from 'date-fns'
 import {
   AlertTriangle,
+  BadgeDollarSign,
+  Banknote,
   Download,
   Loader2,
   Package,
@@ -13,6 +16,7 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  TrendingUp,
   Truck,
   Warehouse,
 } from 'lucide-react'
@@ -69,6 +73,7 @@ function InventoryKpiCard({
   icon: Icon,
   iconWrapClass,
   iconClass,
+  valueClassName,
 }: {
   label: string
   value: ReactNode
@@ -76,13 +81,16 @@ function InventoryKpiCard({
   icon: LucideIcon
   iconWrapClass: string
   iconClass: string
+  valueClassName?: string
 }) {
   return (
     <Card className="dashboard-card p-5">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
-          <p className="mt-2 text-2xl font-bold tabular-nums text-foreground">{value}</p>
+          <p className={cn('mt-2 text-2xl font-bold tabular-nums text-foreground', valueClassName)}>
+            {value}
+          </p>
           <p className="mt-1 text-xs text-muted-foreground">{subtitle}</p>
         </div>
         <div className={cn('shrink-0 rounded-2xl p-3', iconWrapClass)}>
@@ -128,6 +136,90 @@ const WAREHOUSE_PRESETS = [
 
 const DTC_EDIT_WH_CUSTOM = '__dtc_inv_wh_custom__'
 
+type PeriodPreset = 'today' | '7d' | 'week' | 'month' | 'custom'
+
+type OrderForProfit = {
+  orderedAt: string
+  discountGhs: number
+  items: Array<{
+    sku?: string
+    inventoryItemId?: string
+    qty: number
+    unitPrice: number
+  }>
+}
+
+function dateInputValue(date: Date) {
+  return format(date, 'yyyy-MM-dd')
+}
+
+function periodBounds(
+  preset: PeriodPreset,
+  customFrom: string,
+  customTo: string,
+): { start: Date; end: Date; label: string } | { error: string } {
+  const now = new Date()
+  if (preset === 'today') {
+    return { start: startOfDay(now), end: now, label: 'Today' }
+  }
+  if (preset === '7d') {
+    const start = startOfDay(subDays(now, 6))
+    return { start, end: now, label: 'Last 7 days' }
+  }
+  if (preset === 'week') {
+    const start = startOfWeek(now, { weekStartsOn: 1 })
+    return { start, end: now, label: 'This week' }
+  }
+  if (preset === 'month') {
+    return { start: startOfMonth(now), end: now, label: 'This month' }
+  }
+  const from = new Date(`${customFrom}T00:00:00`)
+  const to = new Date(`${customTo}T00:00:00`)
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
+    return { error: 'Pick a start and end date' }
+  }
+  if (from.getTime() > to.getTime()) return { error: 'Start must be before end' }
+  return {
+    start: startOfDay(from),
+    end: endOfDay(to),
+    label: `${format(from, 'd MMM')} – ${format(to, 'd MMM yyyy')}`,
+  }
+}
+
+function readOrders(raw: unknown): OrderForProfit[] {
+  if (!Array.isArray(raw)) return []
+  const orders: OrderForProfit[] = []
+  for (const row of raw) {
+    if (!row || typeof row !== 'object') continue
+    const record = row as Record<string, unknown>
+    if (typeof record.orderedAt !== 'string') continue
+    const items = Array.isArray(record.items)
+      ? record.items.flatMap((item) => {
+          if (!item || typeof item !== 'object') return []
+          const line = item as Record<string, unknown>
+          const qty = Number(line.qty)
+          const unitPrice = Number(line.unitPrice)
+          if (!Number.isFinite(qty) || !Number.isFinite(unitPrice)) return []
+          return [
+            {
+              sku: typeof line.sku === 'string' ? line.sku : undefined,
+              inventoryItemId:
+                typeof line.inventoryItemId === 'string' ? line.inventoryItemId : undefined,
+              qty,
+              unitPrice,
+            },
+          ]
+        })
+      : []
+    orders.push({
+      orderedAt: record.orderedAt,
+      discountGhs: Number(record.discountGhs) || 0,
+      items,
+    })
+  }
+  return orders
+}
+
 export function DtcInventoryView({ canDelete = false }: { canDelete?: boolean }) {
   const [items, setItems] = useState<InventoryRow[]>([])
   const [stats, setStats] = useState<StatsPayload | null>(null)
@@ -135,6 +227,11 @@ export function DtcInventoryView({ canDelete = false }: { canDelete?: boolean })
   const [query, setQuery] = useState('')
   const [warehouseFilter, setWarehouseFilter] = useState<string>('all')
   const [healthFilter, setHealthFilter] = useState<'all' | StockHealth>('all')
+  const [orders, setOrders] = useState<OrderForProfit[]>([])
+  const [ordersError, setOrdersError] = useState(false)
+  const [period, setPeriod] = useState<PeriodPreset>('month')
+  const [customFrom, setCustomFrom] = useState(() => dateInputValue(startOfMonth(new Date())))
+  const [customTo, setCustomTo] = useState(() => dateInputValue(new Date()))
 
   const [createOpen, setCreateOpen] = useState(false)
   const [creating, setCreating] = useState(false)
@@ -179,8 +276,11 @@ export function DtcInventoryView({ canDelete = false }: { canDelete?: boolean })
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const res = await fetch('/api/dtc/inventory', { credentials: 'include' })
-      if (res.status === 401) {
+      const [res, orderRes] = await Promise.all([
+        fetch('/api/dtc/inventory', { credentials: 'include' }),
+        fetch('/api/dtc/orders', { credentials: 'include' }),
+      ])
+      if (res.status === 401 || orderRes.status === 401) {
         toast.error('Session expired. Sign in again.')
         return
       }
@@ -191,6 +291,14 @@ export function DtcInventoryView({ canDelete = false }: { canDelete?: boolean })
       }
       setItems(data.items)
       setStats(data.stats)
+      if (!orderRes.ok) {
+        setOrders([])
+        setOrdersError(true)
+      } else {
+        const orderData = (await orderRes.json()) as { orders?: unknown }
+        setOrders(readOrders(orderData.orders))
+        setOrdersError(false)
+      }
     } catch {
       toast.error('Could not load inventory')
     } finally {
@@ -236,6 +344,12 @@ export function DtcInventoryView({ canDelete = false }: { canDelete?: boolean })
     let totalOnHand = 0
     let daysCoverSum = 0
     let daysCoverCount = 0
+    let costValueGhs = 0
+    let costUnits = 0
+    let costMissing = 0
+    let priceValueGhs = 0
+    let priceUnits = 0
+    let priceMissing = 0
 
     for (const row of items) {
       if (row.health === 'ok') ok += 1
@@ -246,14 +360,89 @@ export function DtcInventoryView({ canDelete = false }: { canDelete?: boolean })
         daysCoverSum += row.daysCover
         daysCoverCount += 1
       }
+      if (typeof row.costGhs === 'number' && Number.isFinite(row.costGhs)) {
+        costValueGhs += row.onHand * row.costGhs
+        costUnits += row.onHand
+      } else {
+        costMissing += 1
+      }
+      if (typeof row.priceGhs === 'number' && Number.isFinite(row.priceGhs)) {
+        priceValueGhs += row.onHand * row.priceGhs
+        priceUnits += row.onHand
+      } else {
+        priceMissing += 1
+      }
     }
 
     const tracked = items.length
     const healthyPct = tracked > 0 ? (ok / tracked) * 100 : null
     const avgDaysCover = daysCoverCount > 0 ? daysCoverSum / daysCoverCount : null
 
-    return { ok, low, critical, totalOnHand, healthyPct, avgDaysCover }
+    return {
+      ok,
+      low,
+      critical,
+      totalOnHand,
+      healthyPct,
+      avgDaysCover,
+      costValueGhs,
+      costUnits,
+      costMissing,
+      priceValueGhs,
+      priceUnits,
+      priceMissing,
+    }
   }, [items])
+
+  const periodProfit = useMemo(() => {
+    const bounds = periodBounds(period, customFrom, customTo)
+    if ('error' in bounds) {
+      return {
+        label: 'Custom',
+        error: bounds.error,
+        profitGhs: 0,
+        revenueGhs: 0,
+        orderCount: 0,
+        uncostedUnits: 0,
+      }
+    }
+    const byId = new Map(items.map((row) => [row.id, row]))
+    const bySku = new Map(items.map((row) => [row.sku.trim().toUpperCase(), row]))
+    let revenueGhs = 0
+    let costGhs = 0
+    let orderCount = 0
+    let uncostedUnits = 0
+    for (const order of orders) {
+      const when = new Date(order.orderedAt)
+      if (Number.isNaN(when.getTime())) continue
+      if (when < bounds.start || when > bounds.end) continue
+      orderCount += 1
+      const subtotal = order.items.reduce((sum, item) => sum + item.qty * item.unitPrice, 0)
+      const discount = Math.min(Math.max(0, order.discountGhs), subtotal)
+      for (const item of order.items) {
+        const lineRevenue = item.qty * item.unitPrice
+        const share = subtotal > 0 ? lineRevenue / subtotal : 0
+        const matched =
+          (item.inventoryItemId ? byId.get(item.inventoryItemId) : undefined) ??
+          (item.sku ? bySku.get(item.sku.trim().toUpperCase()) : undefined)
+        const unitCost = matched?.costGhs
+        if (typeof unitCost !== 'number' || !Number.isFinite(unitCost)) {
+          uncostedUnits += item.qty
+          continue
+        }
+        revenueGhs += lineRevenue - discount * share
+        costGhs += item.qty * unitCost
+      }
+    }
+    return {
+      label: bounds.label,
+      error: null as string | null,
+      profitGhs: revenueGhs - costGhs,
+      revenueGhs,
+      orderCount,
+      uncostedUnits,
+    }
+  }, [customFrom, customTo, items, orders, period])
 
   const editSkuDuplicate = useMemo(() => {
     if (!editOpen || !editRow) return false
@@ -741,6 +930,111 @@ export function DtcInventoryView({ canDelete = false }: { canDelete?: boolean })
             iconWrapClass="bg-sky-500/10"
             iconClass="text-sky-600 dark:text-sky-400"
           />
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <p className="text-sm font-semibold text-foreground">Stock value and profit</p>
+              <p className="text-xs text-muted-foreground">
+                Cost and price are the stock on hand now. Profit is DTC orders in the selected period.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Select value={period} onValueChange={(value) => setPeriod(value as PeriodPreset)}>
+                <SelectTrigger className="h-9 w-[150px]" aria-label="Profit period">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="today">Today</SelectItem>
+                  <SelectItem value="7d">Last 7 days</SelectItem>
+                  <SelectItem value="week">This week</SelectItem>
+                  <SelectItem value="month">This month</SelectItem>
+                  <SelectItem value="custom">Custom</SelectItem>
+                </SelectContent>
+              </Select>
+              {period === 'custom' ? (
+                <>
+                  <Input
+                    type="date"
+                    value={customFrom}
+                    onChange={(event) => setCustomFrom(event.target.value)}
+                    className="h-9 w-[9.75rem]"
+                    aria-label="Profit period start"
+                  />
+                  <span className="text-xs text-muted-foreground">to</span>
+                  <Input
+                    type="date"
+                    value={customTo}
+                    onChange={(event) => setCustomTo(event.target.value)}
+                    className="h-9 w-[9.75rem]"
+                    aria-label="Profit period end"
+                  />
+                </>
+              ) : null}
+            </div>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <InventoryKpiCard
+              label="Cost stock value"
+              value={loading ? '—' : formatGhs(inventoryInsights.costValueGhs)}
+              valueClassName="text-xl leading-tight"
+              subtitle={
+                loading
+                  ? 'On hand × cost'
+                  : `${inventoryInsights.costUnits.toLocaleString()} units${
+                      inventoryInsights.costMissing > 0
+                        ? ` · ${inventoryInsights.costMissing} SKU${inventoryInsights.costMissing === 1 ? '' : 's'} with no cost`
+                        : ''
+                    }`
+              }
+              icon={Banknote}
+              iconWrapClass="bg-slate-500/10"
+              iconClass="text-slate-600 dark:text-slate-300"
+            />
+            <InventoryKpiCard
+              label="Price stock value"
+              value={loading ? '—' : formatGhs(inventoryInsights.priceValueGhs)}
+              valueClassName="text-xl leading-tight"
+              subtitle={
+                loading
+                  ? 'On hand × selling price'
+                  : `${inventoryInsights.priceUnits.toLocaleString()} units${
+                      inventoryInsights.priceMissing > 0
+                        ? ` · ${inventoryInsights.priceMissing} SKU${inventoryInsights.priceMissing === 1 ? '' : 's'} with no price`
+                        : ''
+                    }`
+              }
+              icon={BadgeDollarSign}
+              iconWrapClass="bg-primary/10"
+              iconClass="text-primary"
+            />
+            <InventoryKpiCard
+              label="Profit"
+              value={
+                loading || ordersError || periodProfit.error
+                  ? '—'
+                  : formatGhs(periodProfit.profitGhs)
+              }
+              valueClassName="text-xl leading-tight"
+              subtitle={
+                loading
+                  ? 'Sold price minus cost'
+                  : ordersError
+                    ? 'Could not load orders'
+                    : periodProfit.error
+                      ? periodProfit.error
+                      : `${periodProfit.label} · ${periodProfit.orderCount.toLocaleString()} order${periodProfit.orderCount === 1 ? '' : 's'} · ${formatGhs(periodProfit.revenueGhs)} sold${
+                          periodProfit.uncostedUnits > 0
+                            ? ` · ${periodProfit.uncostedUnits.toLocaleString()} units with no cost left out`
+                            : ''
+                        }`
+              }
+              icon={TrendingUp}
+              iconWrapClass="bg-emerald-500/10"
+              iconClass="text-emerald-600 dark:text-emerald-400"
+            />
+          </div>
         </div>
 
         <Card className="dashboard-card p-4 sm:p-5">
