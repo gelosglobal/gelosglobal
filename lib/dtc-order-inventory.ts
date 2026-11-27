@@ -132,16 +132,19 @@ export async function attachResolvedInventoryIds(
     qty: number
     unitPrice: number
     inventoryItemId?: string
+    discountGhs?: number
   }>,
 ): Promise<DtcOrderItem[]> {
   const out: DtcOrderItem[] = []
   for (const item of items) {
     const id = await resolveOrderLineInventoryId(db, item)
+    const discount = Number(item.discountGhs)
     out.push({
       sku: item.sku,
       name: item.name,
       qty: item.qty,
       unitPrice: item.unitPrice,
+      ...(Number.isFinite(discount) && discount > 0 ? { discountGhs: discount } : {}),
       ...(id ? { inventoryItemId: id.toHexString() } : {}),
     })
   }

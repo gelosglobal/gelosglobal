@@ -10,6 +10,8 @@ export type SfB2bInvoiceItem = {
   sku?: string
   qty: number
   unitPriceGhs: number
+  /** Amount off this line, capped at qty × unit price. */
+  discountGhs?: number
   /** Optional unit cost (for margin calculations). */
   unitCostGhs?: number
   /** `sf_inventory` row id when the line reduces retail stock. */
@@ -233,6 +235,24 @@ export type CreateSfB2bInvoiceInput = {
   notes?: string
 }
 
+function storedInvoiceItem(it: SfB2bInvoiceItem): SfB2bInvoiceItem {
+  const gross = Math.max(0, it.qty * it.unitPriceGhs)
+  const raw = Number(it.discountGhs)
+  const discount = Number.isFinite(raw) && raw > 0 && gross > 0 ? Math.min(gross, raw) : 0
+  const inv = it.inventoryItemId?.trim()
+  return {
+    name: it.name.trim(),
+    sku: it.sku?.trim() ? it.sku.trim() : undefined,
+    qty: it.qty,
+    unitPriceGhs: it.unitPriceGhs,
+    ...(discount > 0 ? { discountGhs: discount } : {}),
+    ...(typeof it.unitCostGhs === 'number' && Number.isFinite(it.unitCostGhs)
+      ? { unitCostGhs: it.unitCostGhs }
+      : {}),
+    ...(inv && ObjectId.isValid(inv) ? { inventoryItemId: inv } : {}),
+  }
+}
+
 export async function createSfB2bInvoice(
   db: Db,
   input: CreateSfB2bInvoiceInput,
@@ -263,20 +283,7 @@ export async function createSfB2bInvoice(
     paidAt: derived.paidAt,
     paymentMethod: derived.paymentMethod ?? input.paymentMethod,
     payments,
-    items: input.items?.map((it) => {
-      const inv = it.inventoryItemId?.trim()
-      return {
-        name: it.name.trim(),
-        sku: it.sku?.trim() ? it.sku.trim() : undefined,
-        qty: it.qty,
-        unitPriceGhs: it.unitPriceGhs,
-        unitCostGhs:
-          typeof it.unitCostGhs === 'number' && Number.isFinite(it.unitCostGhs)
-            ? it.unitCostGhs
-            : undefined,
-        ...(inv && ObjectId.isValid(inv) ? { inventoryItemId: inv } : {}),
-      }
-    }),
+    items: input.items?.map(storedInvoiceItem),
     dueAt: input.dueAt,
     repName: input.repName?.trim() || undefined,
     notes: input.notes?.trim() || undefined,
@@ -320,20 +327,7 @@ export async function updateSfB2bInvoice(
     $set.items =
       patch.items == null
         ? undefined
-        : patch.items.map((it) => {
-            const inv = it.inventoryItemId?.trim()
-            return {
-              name: it.name.trim(),
-              sku: it.sku?.trim() ? it.sku.trim() : undefined,
-              qty: it.qty,
-              unitPriceGhs: it.unitPriceGhs,
-              unitCostGhs:
-                typeof it.unitCostGhs === 'number' && Number.isFinite(it.unitCostGhs)
-                  ? it.unitCostGhs
-                  : undefined,
-              ...(inv && ObjectId.isValid(inv) ? { inventoryItemId: inv } : {}),
-            }
-          })
+        : patch.items.map(storedInvoiceItem)
   }
   if (patch.dueAt !== undefined) $set.dueAt = patch.dueAt ?? undefined
   if (patch.repName !== undefined) $set.repName = patch.repName ? patch.repName.trim() : undefined

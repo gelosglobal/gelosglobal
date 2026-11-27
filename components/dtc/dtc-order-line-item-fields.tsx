@@ -24,6 +24,7 @@ export type DtcInventoryPickerRow = {
   name: string
   warehouse: string
   priceGhs: number | null
+  costGhs: number | null
   onHand: number
 }
 
@@ -39,9 +40,13 @@ export function normalizeDtcInventoryPickerRows(raw: unknown[]): DtcInventoryPic
     const warehouse = typeof o.warehouse === 'string' ? o.warehouse : ''
     const priceGhs =
       typeof o.priceGhs === 'number' && Number.isFinite(o.priceGhs) ? o.priceGhs : null
+    const costGhs =
+      typeof o.costGhs === 'number' && Number.isFinite(o.costGhs) && o.costGhs > 0
+        ? o.costGhs
+        : null
     const onHand =
       typeof o.onHand === 'number' && Number.isFinite(o.onHand) ? Math.max(0, o.onHand) : 0
-    normalized.push({ id, sku, name, warehouse, priceGhs, onHand })
+    normalized.push({ id, sku, name, warehouse, priceGhs, costGhs, onHand })
   }
   normalized.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
   return normalized
@@ -56,12 +61,37 @@ export type DtcOrderLineDraftItem = {
   name: string
   qty: string
   unitPrice: string
+  /** Amount off this line, capped at qty × unit price. */
+  discountGhs?: string
   /** From a saved order when `pick` is custom but the line is still tied to `dtc_inventory`. */
   inventoryItemId?: string
 }
 
 export function emptyDraftItem(): DtcOrderLineDraftItem {
-  return { pick: INV_PICK_NONE, sku: '', name: '', qty: '1', unitPrice: '' }
+  return { pick: INV_PICK_NONE, sku: '', name: '', qty: '1', unitPrice: '', discountGhs: '' }
+}
+
+/** Qty × price, the line discount capped at that amount, and the price after discount. */
+export function draftLineMoney(item: {
+  qty: string
+  unitPrice: string
+  discountGhs?: string
+}): { qty: number; unitPrice: number; gross: number; discount: number; net: number } | null {
+  const qty = Number.parseInt(item.qty, 10)
+  const unitPrice = Number.parseFloat(item.unitPrice)
+  if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(unitPrice) || unitPrice < 0) return null
+  const gross = qty * unitPrice
+  const rawText = String(item.discountGhs ?? '').trim()
+  const raw = rawText === '' ? 0 : Number(rawText)
+  const discount = Number.isFinite(raw) && raw > 0 ? Math.min(gross, raw) : 0
+  return { qty, unitPrice, gross, discount, net: Math.max(0, gross - discount) }
+}
+
+export function draftLineDiscountInvalid(item: { discountGhs?: string }): boolean {
+  const rawText = String(item.discountGhs ?? '').trim()
+  if (rawText === '') return false
+  const raw = Number(rawText)
+  return !Number.isFinite(raw) || raw < 0
 }
 
 const MONGO_OBJECT_ID_HEX = /^[a-f\d]{24}$/i
@@ -88,7 +118,15 @@ export function applyInventoryPick(
   catalog: DtcInventoryPickerRow[],
 ): DtcOrderLineDraftItem {
   if (value === INV_PICK_NONE) {
-    return { ...prev, pick: INV_PICK_NONE, sku: '', name: '', unitPrice: '', inventoryItemId: undefined }
+    return {
+      ...prev,
+      pick: INV_PICK_NONE,
+      sku: '',
+      name: '',
+      unitPrice: '',
+      discountGhs: prev.discountGhs,
+      inventoryItemId: undefined,
+    }
   }
   if (value === INV_PICK_CUSTOM) {
     return { ...prev, pick: INV_PICK_CUSTOM, inventoryItemId: undefined }
@@ -105,6 +143,7 @@ export function applyInventoryPick(
     name: row.name,
     qty: prev.qty,
     unitPrice: price || prev.unitPrice,
+    discountGhs: prev.discountGhs,
     inventoryItemId: row.id,
   }
 }
@@ -118,6 +157,7 @@ export function DtcOrderLineItemFields({
   onItemPatch,
   onRemove,
   disableRemove,
+  showLineDiscount = false,
   pickerCopy,
 }: {
   idx: number
@@ -128,6 +168,8 @@ export function DtcOrderLineItemFields({
   onItemPatch: (idx: number, patch: Partial<DtcOrderLineDraftItem>) => void
   onRemove: (idx: number) => void
   disableRemove: boolean
+  /** Per-line discount. Orders Engine uses this; other callers keep one order discount. */
+  showLineDiscount?: boolean
   /** Override default “DTC inventory” strings (e.g. B2B → retail stock). */
   pickerCopy?: {
     productPickerLabel?: string
@@ -313,7 +355,7 @@ export function DtcOrderLineItemFields({
         </div>
       ) : null}
 
-      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+      <div className={cn('mt-3 grid gap-3', showLineDiscount ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3')}>
         <div className="space-y-2">
           <Label htmlFor={`${idPrefix}-item-qty-${idx}`}>Qty</Label>
           <Input
@@ -338,15 +380,29 @@ export function DtcOrderLineItemFields({
             onChange={(e) => onItemPatch(idx, { unitPrice: e.target.value })}
           />
         </div>
+        {showLineDiscount ? (
+          <div className="space-y-2">
+            <Label htmlFor={`${idPrefix}-item-discount-${idx}`}>Discount (GHS)</Label>
+            <Input
+              id={`${idPrefix}-item-discount-${idx}`}
+              type="number"
+              inputMode="decimal"
+              min={0}
+              step="0.01"
+              value={item.discountGhs ?? ''}
+              onChange={(e) => onItemPatch(idx, { discountGhs: e.target.value })}
+              placeholder="0.00"
+            />
+          </div>
+        ) : null}
         <div className="flex items-end justify-between gap-2">
           <div className="text-sm text-muted-foreground">
             <span className="block">Line total</span>
             <span className="font-medium text-foreground">
               {(() => {
-                const q = Number.parseInt(item.qty, 10)
-                const u = Number.parseFloat(item.unitPrice)
-                if (!Number.isFinite(q) || !Number.isFinite(u)) return '—'
-                return formatGhs(q * u)
+                const money = draftLineMoney(item)
+                if (!money) return '—'
+                return formatGhs(showLineDiscount ? money.net : money.gross)
               })()}
             </span>
           </div>

@@ -126,6 +126,7 @@ export async function attachResolvedSfInvoiceLineIds(
     qty: number
     unitPriceGhs: number
     unitCostGhs?: number
+    discountGhs?: number
     inventoryItemId?: string
   }>,
 ): Promise<SfB2bInvoiceItem[]> {
@@ -136,11 +137,18 @@ export async function attachResolvedSfInvoiceLineIds(
       typeof item.unitCostGhs === 'number' && Number.isFinite(item.unitCostGhs)
         ? item.unitCostGhs
         : undefined
+    const rawDiscount = Number(item.discountGhs)
+    const gross = Math.max(0, item.qty * item.unitPriceGhs)
+    const discount =
+      Number.isFinite(rawDiscount) && rawDiscount > 0 && gross > 0
+        ? Math.min(gross, rawDiscount)
+        : 0
     out.push({
       name: item.name,
       sku: item.sku,
       qty: item.qty,
       unitPriceGhs: item.unitPriceGhs,
+      ...(discount > 0 ? { discountGhs: discount } : {}),
       ...(unitCost !== undefined ? { unitCostGhs: unitCost } : {}),
       ...(id ? { inventoryItemId: id.toHexString() } : {}),
     })

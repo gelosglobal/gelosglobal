@@ -10,6 +10,7 @@ export type DtcCustomerIntelLedgerItem = {
   name: string
   qty: number
   unitPrice: number
+  discountGhs?: number
 }
 
 export type DtcCustomerIntelLedgerDoc = {
@@ -113,6 +114,12 @@ export function serializeDtcCustomerIntelLedgerRow(
             name: String((it as any).name ?? '').trim(),
             qty: Number((it as any).qty ?? 0) || 0,
             unitPrice: Number((it as any).unitPrice ?? 0) || 0,
+            ...(() => {
+              const gross = (Number((it as any).qty ?? 0) || 0) * (Number((it as any).unitPrice ?? 0) || 0)
+              const raw = Number((it as any).discountGhs)
+              if (!Number.isFinite(raw) || raw <= 0 || gross <= 0) return {}
+              return { discountGhs: Math.min(gross, raw) }
+            })(),
           }))
           .filter((it) => it.name && Number.isFinite(it.qty) && it.qty > 0)
       : [],
@@ -309,6 +316,14 @@ export async function mirrorDtcOrderToCustomerIntelLedger(
       name: String(it.name ?? '').trim(),
       qty: Number(it.qty) || 0,
       unitPrice: Number(it.unitPrice) || 0,
+      ...(() => {
+        const qty = Number(it.qty) || 0
+        const unitPrice = Number(it.unitPrice) || 0
+        const raw = Number(it.discountGhs)
+        const gross = qty * unitPrice
+        if (!Number.isFinite(raw) || raw <= 0 || gross <= 0) return {}
+        return { discountGhs: Math.min(gross, raw) }
+      })(),
     }))
     .filter((it) => it.name && Number.isFinite(it.qty) && it.qty > 0)
 

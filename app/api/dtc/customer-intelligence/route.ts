@@ -49,6 +49,7 @@ const createLedgerRowSchema = z.object({
         name: z.string().trim().min(1).max(200),
         qty: z.coerce.number().int().positive().max(1_000_000),
         unitPrice: z.coerce.number().min(0).max(10_000_000),
+        discountGhs: z.coerce.number().min(0).max(10_000_000).optional(),
       }),
     )
     .optional(),
@@ -100,6 +101,12 @@ export async function POST(request: Request) {
           name: it.name.trim(),
           qty: Number(it.qty),
           unitPrice: Number(it.unitPrice),
+          ...(() => {
+            const gross = Number(it.qty) * Number(it.unitPrice)
+            const raw = Number(it.discountGhs)
+            if (!Number.isFinite(raw) || raw <= 0 || gross <= 0) return {}
+            return { discountGhs: Math.min(gross, raw) }
+          })(),
         }))
         .filter((it) => it.name && Number.isFinite(it.qty) && it.qty > 0)
     : []

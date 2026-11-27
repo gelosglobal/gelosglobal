@@ -59,6 +59,7 @@ const createBodySchema = z.object({
         name: z.string().trim().min(1).max(200),
         qty: z.coerce.number().int().positive().max(1_000_000),
         unitPrice: z.coerce.number().positive().max(10_000_000),
+        discountGhs: z.coerce.number().min(0).max(10_000_000).optional(),
       }),
     )
     .min(1),

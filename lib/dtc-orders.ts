@@ -19,6 +19,44 @@ export type DtcOrderItem = {
   name: string
   qty: number
   unitPrice: number
+  /** Amount off this line. Capped at qty × unit price when the order is saved. */
+  discountGhs?: number
+}
+
+/** Line discount that cannot exceed qty × unit price. */
+export function lineDiscountGhs(item: Pick<DtcOrderItem, 'qty' | 'unitPrice' | 'discountGhs'>): number {
+  const gross = Math.max(0, item.qty * item.unitPrice)
+  const raw = Number(item.discountGhs)
+  if (!Number.isFinite(raw) || raw <= 0 || gross <= 0) return 0
+  return Math.min(gross, raw)
+}
+
+/**
+ * Caps each line discount. When any line has a discount, that sum is the order discount.
+ * Older orders keep a single order-level discount.
+ */
+export function normalizePricedItems(
+  items: DtcOrderItem[],
+  orderDiscountGhs?: number | null,
+): { items: DtcOrderItem[]; discountGhs: number; subtotal: number; totalAmount: number } {
+  const priced = items.map((item) => {
+    const discount = lineDiscountGhs(item)
+    const { discountGhs: _drop, ...rest } = item
+    return discount > 0 ? { ...rest, discountGhs: discount } : rest
+  })
+  const subtotal = priced.reduce((sum, item) => sum + item.qty * item.unitPrice, 0)
+  const lineSum = priced.reduce((sum, item) => sum + (item.discountGhs ?? 0), 0)
+  const fallback = Number(orderDiscountGhs)
+  const discount =
+    lineSum > 0
+      ? Math.min(subtotal, lineSum)
+      : Math.max(0, Math.min(subtotal, Number.isFinite(fallback) ? fallback : 0))
+  return {
+    items: priced,
+    discountGhs: discount,
+    subtotal,
+    totalAmount: Math.max(0, subtotal - discount),
+  }
 }
 
 export type DtcOrderDoc = {
@@ -117,12 +155,7 @@ export async function createDtcOrder(
   db: Db,
   input: CreateDtcOrderInput,
 ): Promise<DtcOrderDoc> {
-  const subtotal = input.items.reduce(
-    (sum, item) => sum + item.qty * item.unitPrice,
-    0,
-  )
-  const discount = Math.max(0, Math.min(subtotal, input.discountGhs ?? 0))
-  const totalAmount = Math.max(0, subtotal - discount)
+  const priced = normalizePricedItems(input.items, input.discountGhs)
   const phone = (input.customerPhone ?? '').trim().slice(0, 40)
   const email = (input.customerEmail ?? '').trim().slice(0, 200)
   const location = (input.customerLocation ?? '').trim().slice(0, 200)
@@ -134,9 +167,9 @@ export async function createDtcOrder(
     ...(location ? { customerLocation: location } : {}),
     channel: input.channel,
     paymentMethod: input.paymentMethod,
-    items: input.items,
-    discountGhs: discount > 0 ? discount : undefined,
-    totalAmount,
+    items: priced.items,
+    discountGhs: priced.discountGhs > 0 ? priced.discountGhs : undefined,
+    totalAmount: priced.totalAmount,
     currency: 'GHS',
     status: input.status ?? 'processing',
     orderedAt: input.orderedAt ?? new Date(),
@@ -208,15 +241,14 @@ export async function updateDtcOrder(
     const existing = await ordersCollection(db).findOne({ _id: id })
     if (!existing) return null
     const items = (patch.items ?? (existing as DtcOrderDoc).items) as DtcOrderItem[]
-    const subtotal = items.reduce((sum, item) => sum + item.qty * item.unitPrice, 0)
     const discountInput =
       patch.discountGhs === undefined
         ? (existing as DtcOrderDoc).discountGhs ?? 0
         : patch.discountGhs ?? 0
-    const discount = Math.max(0, Math.min(subtotal, discountInput))
-    const totalAmount = Math.max(0, subtotal - discount)
-    $set.discountGhs = discount > 0 ? discount : undefined
-    $set.totalAmount = totalAmount
+    const priced = normalizePricedItems(items, discountInput)
+    $set.items = priced.items
+    $set.discountGhs = priced.discountGhs > 0 ? priced.discountGhs : undefined
+    $set.totalAmount = priced.totalAmount
   }
 
   const res = await ordersCollection(db).findOneAndUpdate(

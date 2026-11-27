@@ -54,6 +54,8 @@ import { Textarea } from '@/components/ui/textarea'
 import { formatGhs } from '@/lib/dtc-orders'
 import {
   applyInventoryPick,
+  draftLineDiscountInvalid,
+  draftLineMoney,
   DtcOrderLineItemFields,
   emptyDraftItem,
   INV_PICK_CUSTOM,
@@ -62,6 +64,39 @@ import {
   type DtcInventoryPickerRow,
   type DtcOrderLineDraftItem,
 } from '@/components/dtc/dtc-order-line-item-fields'
+
+function invoiceDraftTotals(items: DtcOrderLineDraftItem[]) {
+  let gross = 0
+  let discount = 0
+  let lines = 0
+  for (const it of items) {
+    if (!it.name.trim()) continue
+    const money = draftLineMoney(it)
+    if (!money) continue
+    lines += 1
+    gross += money.gross
+    discount += money.discount
+  }
+  return { lines, gross, discount, net: Math.max(0, gross - discount) }
+}
+
+function invoiceItemsFromDraft(items: DtcOrderLineDraftItem[]) {
+  return items.flatMap((it) => {
+    const money = draftLineMoney(it)
+    if (!money || !it.name.trim()) return []
+    const invId = inventoryItemIdForOrderPayload(it)
+    return [
+      {
+        name: it.name.trim(),
+        qty: money.qty,
+        unitPriceGhs: money.unitPrice,
+        ...(money.discount > 0 ? { discountGhs: money.discount } : {}),
+        ...(it.sku.trim() ? { sku: it.sku.trim() } : {}),
+        ...(invId ? { inventoryItemId: invId } : {}),
+      },
+    ]
+  })
+}
 
 function sfInventoryJsonToPickerRaw(rows: unknown[]): unknown[] {
   return rows.map((x) => {
@@ -115,6 +150,7 @@ type CollectionRow = {
     sku?: string
     qty: number
     unitPriceGhs: number
+    discountGhs?: number
     inventoryItemId?: string
   }[]
   dueAt: string | null
@@ -478,6 +514,7 @@ export function B2bPaymentsView() {
                 name: it.name ?? '',
                 qty: String(it.qty ?? 1),
                 unitPrice: String(it.unitPriceGhs ?? ''),
+                discountGhs: it.discountGhs && it.discountGhs > 0 ? String(it.discountGhs) : '',
                 ...(idFromOrder && /^[a-f\d]{24}$/i.test(idFromOrder)
                   ? { inventoryItemId: idFromOrder }
                   : {}),
@@ -502,8 +539,18 @@ export function B2bPaymentsView() {
       toast.error('Outlet and invoice are required')
       return
     }
-    const amountGhs = Number(form.amountGhs)
-    const discountGhs = form.discountGhs.trim() === '' ? 0 : Number(form.discountGhs)
+    if (form.items.some((it) => draftLineDiscountInvalid(it))) {
+      toast.error('Enter a valid discount on each line')
+      return
+    }
+    const lineTotals = invoiceDraftTotals(form.items)
+    const amountGhs = lineTotals.lines > 0 ? lineTotals.gross : Number(form.amountGhs)
+    const discountGhs =
+      lineTotals.lines > 0
+        ? lineTotals.discount
+        : form.discountGhs.trim() === ''
+          ? 0
+          : Number(form.discountGhs)
     const paidGhs = form.paidGhs.trim() === '' ? 0 : Number(form.paidGhs)
     if (
       !Number.isFinite(amountGhs) ||
@@ -519,24 +566,7 @@ export function B2bPaymentsView() {
     const invoiceAt = form.invoiceDate.trim() ? dateToIsoNoon(form.invoiceDate) : undefined
     const dueAt = form.dueDate.trim() ? dateToIsoNoon(form.dueDate) : invoiceAt
     const paidAt = form.paidDate.trim() ? dateToIsoNoon(form.paidDate) : undefined
-    const items = form.items
-      .map((it) => {
-        const name = it.name.trim()
-        const qty = Number.parseInt(it.qty, 10)
-        const unitPriceGhs = Number.parseFloat(it.unitPrice)
-        const invId = inventoryItemIdForOrderPayload(it)
-        if (!name) return null
-        if (!Number.isFinite(qty) || qty <= 0) return null
-        if (!Number.isFinite(unitPriceGhs) || unitPriceGhs < 0) return null
-        return {
-          name,
-          qty,
-          unitPriceGhs,
-          ...(it.sku.trim() ? { sku: it.sku.trim() } : {}),
-          ...(invId ? { inventoryItemId: invId } : {}),
-        }
-      })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    const items = invoiceItemsFromDraft(form.items)
     setCreating(true)
     try {
       const res = await fetch('/api/sf/b2b-payments', {
@@ -586,8 +616,18 @@ export function B2bPaymentsView() {
       toast.error('Outlet and invoice are required')
       return
     }
-    const amountGhs = Number(editForm.amountGhs)
-    const discountGhs = editForm.discountGhs.trim() === '' ? 0 : Number(editForm.discountGhs)
+    if (editForm.items.some((it) => draftLineDiscountInvalid(it))) {
+      toast.error('Enter a valid discount on each line')
+      return
+    }
+    const lineTotals = invoiceDraftTotals(editForm.items)
+    const amountGhs = lineTotals.lines > 0 ? lineTotals.gross : Number(editForm.amountGhs)
+    const discountGhs =
+      lineTotals.lines > 0
+        ? lineTotals.discount
+        : editForm.discountGhs.trim() === ''
+          ? 0
+          : Number(editForm.discountGhs)
     const paidGhs = editForm.paidGhs.trim() === '' ? 0 : Number(editForm.paidGhs)
     if (
       !Number.isFinite(amountGhs) ||
@@ -603,24 +643,7 @@ export function B2bPaymentsView() {
     const invoiceAt = editForm.invoiceDate.trim() ? dateToIsoNoon(editForm.invoiceDate) : null
     const dueAt = editForm.dueDate.trim() ? dateToIsoNoon(editForm.dueDate) : null
     const paidAt = editForm.paidDate.trim() ? dateToIsoNoon(editForm.paidDate) : null
-    const items = editForm.items
-      .map((it) => {
-        const name = it.name.trim()
-        const qty = Number.parseInt(it.qty, 10)
-        const unitPriceGhs = Number.parseFloat(it.unitPrice)
-        const invId = inventoryItemIdForOrderPayload(it)
-        if (!name) return null
-        if (!Number.isFinite(qty) || qty <= 0) return null
-        if (!Number.isFinite(unitPriceGhs) || unitPriceGhs < 0) return null
-        return {
-          name,
-          qty,
-          unitPriceGhs,
-          ...(it.sku.trim() ? { sku: it.sku.trim() } : {}),
-          ...(invId ? { inventoryItemId: invId } : {}),
-        }
-      })
-      .filter((x): x is NonNullable<typeof x> => Boolean(x))
+    const items = invoiceItemsFromDraft(editForm.items)
     setEditing(true)
     try {
       const res = await fetch(`/api/sf/b2b-payments/${editId}`, {
@@ -1014,7 +1037,7 @@ export function B2bPaymentsView() {
                   Add invoice
                 </Button>
               </DialogTrigger>
-              <DialogContent className="max-h-[min(90vh,40rem)] overflow-y-auto sm:max-w-lg">
+              <DialogContent className="max-h-[min(92vh,52rem)] overflow-y-auto sm:max-w-4xl">
                 <form onSubmit={submitCreate}>
                   <DialogHeader>
                     <DialogTitle>Add B2B invoice</DialogTitle>
@@ -1122,31 +1145,48 @@ export function B2bPaymentsView() {
                         required
                       />
                     </div>
-                    <div className="grid gap-4 sm:grid-cols-2">
-                      <div className="space-y-2">
-                        <Label htmlFor="b2b-amt">Amount (GHS)</Label>
-                        <Input
-                          id="b2b-amt"
-                          inputMode="decimal"
-                          value={form.amountGhs}
-                          onChange={(e) => setForm((f) => ({ ...f, amountGhs: e.target.value }))}
-                          placeholder="0.00"
-                          required
-                        />
-                      </div>
-                      <div className="space-y-2">
-                        <Label htmlFor="b2b-discount">Discount (GHS)</Label>
-                        <Input
-                          id="b2b-discount"
-                          inputMode="decimal"
-                          value={form.discountGhs}
-                          onChange={(e) =>
-                            setForm((f) => ({ ...f, discountGhs: e.target.value }))
-                          }
-                          placeholder="0.00"
-                        />
-                      </div>
-                    </div>
+                    {(() => {
+                      const totals = invoiceDraftTotals(form.items)
+                      const fromLines = totals.lines > 0
+                      return (
+                        <div className="space-y-2">
+                          <div className="grid gap-4 sm:grid-cols-2">
+                            <div className="space-y-2">
+                              <Label htmlFor="b2b-amt">Amount (GHS)</Label>
+                              <Input
+                                id="b2b-amt"
+                                inputMode="decimal"
+                                value={fromLines ? String(totals.gross) : form.amountGhs}
+                                onChange={(e) =>
+                                  setForm((f) => ({ ...f, amountGhs: e.target.value }))
+                                }
+                                placeholder="0.00"
+                                required
+                                readOnly={fromLines}
+                              />
+                            </div>
+                            <div className="space-y-2">
+                              <Label htmlFor="b2b-discount">Discount (GHS)</Label>
+                              <Input
+                                id="b2b-discount"
+                                inputMode="decimal"
+                                value={fromLines ? String(totals.discount) : form.discountGhs}
+                                onChange={(e) =>
+                                  setForm((f) => ({ ...f, discountGhs: e.target.value }))
+                                }
+                                placeholder="0.00"
+                                readOnly={fromLines}
+                              />
+                            </div>
+                          </div>
+                          {fromLines ? (
+                            <p className="text-xs text-muted-foreground">
+                              From the products below. Invoice total {formatGhs(totals.net)}.
+                            </p>
+                          ) : null}
+                        </div>
+                      )
+                    })()}
                     <div className="grid gap-4 sm:grid-cols-2">
                       <div className="space-y-2">
                         <Label htmlFor="b2b-paid">Paid (GHS)</Label>
@@ -1247,9 +1287,32 @@ export function B2bPaymentsView() {
                               }))
                             }
                             disableRemove={false}
+                            showLineDiscount
                           />
                         ))}
                       </div>
+                      {(() => {
+                        const totals = invoiceDraftTotals(form.items)
+                        if (totals.lines === 0) return null
+                        return (
+                          <div className="ml-auto flex w-full max-w-xs flex-col gap-1 text-sm">
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-muted-foreground">Subtotal</span>
+                              <span className="tabular-nums">{formatGhs(totals.gross)}</span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="text-muted-foreground">Discount</span>
+                              <span className="tabular-nums text-rose-600 dark:text-rose-400">
+                                {totals.discount > 0 ? `−${formatGhs(totals.discount)}` : formatGhs(0)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-1 font-medium">
+                              <span>Invoice total</span>
+                              <span className="tabular-nums">{formatGhs(totals.net)}</span>
+                            </div>
+                          </div>
+                        )
+                      })()}
                       <p className="text-xs text-muted-foreground">
                         Pick from retail / wholesale stock to reduce on-hand when the invoice is saved. Manual
                         lines do not move inventory. Items also show via the eye icon in the table.
@@ -1546,7 +1609,7 @@ export function B2bPaymentsView() {
           if (!open) setEditOutletMode('select')
         }}
       >
-        <DialogContent className="max-h-[min(90vh,40rem)] overflow-y-auto sm:max-w-lg">
+        <DialogContent className="max-h-[min(92vh,52rem)] overflow-y-auto sm:max-w-4xl">
           <form onSubmit={submitEdit}>
             <DialogHeader>
               <DialogTitle>Edit invoice</DialogTitle>
@@ -1643,29 +1706,46 @@ export function B2bPaymentsView() {
                   required
                 />
               </div>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="edit-b2b-amt">Amount (GHS)</Label>
-                  <Input
-                    id="edit-b2b-amt"
-                    inputMode="decimal"
-                    value={editForm.amountGhs}
-                    onChange={(e) => setEditForm((f) => ({ ...f, amountGhs: e.target.value }))}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="edit-b2b-discount">Discount (GHS)</Label>
-                  <Input
-                    id="edit-b2b-discount"
-                    inputMode="decimal"
-                    value={editForm.discountGhs}
-                    onChange={(e) =>
-                      setEditForm((f) => ({ ...f, discountGhs: e.target.value }))
-                    }
-                    placeholder="0.00"
-                  />
-                </div>
-              </div>
+              {(() => {
+                const totals = invoiceDraftTotals(editForm.items)
+                const fromLines = totals.lines > 0
+                return (
+                  <div className="space-y-2">
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label htmlFor="edit-b2b-amt">Amount (GHS)</Label>
+                        <Input
+                          id="edit-b2b-amt"
+                          inputMode="decimal"
+                          value={fromLines ? String(totals.gross) : editForm.amountGhs}
+                          onChange={(e) =>
+                            setEditForm((f) => ({ ...f, amountGhs: e.target.value }))
+                          }
+                          readOnly={fromLines}
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="edit-b2b-discount">Discount (GHS)</Label>
+                        <Input
+                          id="edit-b2b-discount"
+                          inputMode="decimal"
+                          value={fromLines ? String(totals.discount) : editForm.discountGhs}
+                          onChange={(e) =>
+                            setEditForm((f) => ({ ...f, discountGhs: e.target.value }))
+                          }
+                          placeholder="0.00"
+                          readOnly={fromLines}
+                        />
+                      </div>
+                    </div>
+                    {fromLines ? (
+                      <p className="text-xs text-muted-foreground">
+                        From the products below. Invoice total {formatGhs(totals.net)}.
+                      </p>
+                    ) : null}
+                  </div>
+                )
+              })()}
               <div className="grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="edit-b2b-paid">Paid (GHS)</Label>
@@ -1774,9 +1854,32 @@ export function B2bPaymentsView() {
                         }))
                       }
                       disableRemove={false}
+                      showLineDiscount
                     />
                   ))}
                 </div>
+                {(() => {
+                  const totals = invoiceDraftTotals(editForm.items)
+                  if (totals.lines === 0) return null
+                  return (
+                    <div className="ml-auto flex w-full max-w-xs flex-col gap-1 text-sm">
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-muted-foreground">Subtotal</span>
+                        <span className="tabular-nums">{formatGhs(totals.gross)}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-muted-foreground">Discount</span>
+                        <span className="tabular-nums text-rose-600 dark:text-rose-400">
+                          {totals.discount > 0 ? `−${formatGhs(totals.discount)}` : formatGhs(0)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-1 font-medium">
+                        <span>Invoice total</span>
+                        <span className="tabular-nums">{formatGhs(totals.net)}</span>
+                      </div>
+                    </div>
+                  )
+                })()}
                 <p className="text-xs text-muted-foreground">
                   Pick from retail / wholesale stock to adjust on-hand when you save. Manual lines do not move
                   inventory. Items also show via the eye icon in the table.
@@ -1820,34 +1923,59 @@ export function B2bPaymentsView() {
                     <TableHead className="hidden sm:table-cell">SKU</TableHead>
                     <TableHead className="text-right">Qty</TableHead>
                     <TableHead className="text-right">Unit</TableHead>
+                    <TableHead className="text-right">Discount</TableHead>
                     <TableHead className="text-right">Total</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {itemsForModal.map((it, idx) => (
-                    <TableRow key={`${it.name}-${it.sku ?? ''}-${idx}`}>
-                      <TableCell className="font-medium">{it.name}</TableCell>
-                      <TableCell className="hidden sm:table-cell font-mono text-xs text-muted-foreground">
-                        {it.sku ?? '—'}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">{it.qty}</TableCell>
-                      <TableCell className="text-right tabular-nums">{formatGhs(it.unitPriceGhs)}</TableCell>
-                      <TableCell className="text-right font-semibold tabular-nums">
-                        {formatGhs(it.qty * it.unitPriceGhs)}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                  {itemsForModal.map((it, idx) => {
+                    const gross = it.qty * it.unitPriceGhs
+                    const discount = Math.min(gross, Math.max(0, Number(it.discountGhs) || 0))
+                    return (
+                      <TableRow key={`${it.name}-${it.sku ?? ''}-${idx}`}>
+                        <TableCell className="font-medium">{it.name}</TableCell>
+                        <TableCell className="hidden sm:table-cell font-mono text-xs text-muted-foreground">
+                          {it.sku ?? '—'}
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">{it.qty}</TableCell>
+                        <TableCell className="text-right tabular-nums">{formatGhs(it.unitPriceGhs)}</TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {discount > 0 ? `−${formatGhs(discount)}` : '—'}
+                        </TableCell>
+                        <TableCell className="text-right font-semibold tabular-nums">
+                          {formatGhs(Math.max(0, gross - discount))}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  })}
                 </TableBody>
               </Table>
 
-              <div className="flex items-center justify-end gap-4">
-                <span className="text-sm text-muted-foreground">Subtotal</span>
-                <span className="text-base font-semibold tabular-nums">
-                  {formatGhs(
-                    itemsForModal.reduce((s, it) => s + it.qty * it.unitPriceGhs, 0),
-                  )}
-                </span>
-              </div>
+              {(() => {
+                const gross = itemsForModal.reduce((s, it) => s + it.qty * it.unitPriceGhs, 0)
+                const discount = itemsForModal.reduce((s, it) => {
+                  const line = it.qty * it.unitPriceGhs
+                  return s + Math.min(line, Math.max(0, Number(it.discountGhs) || 0))
+                }, 0)
+                return (
+                  <div className="ml-auto flex w-full max-w-xs flex-col gap-1 text-sm">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-muted-foreground">Subtotal</span>
+                      <span className="tabular-nums">{formatGhs(gross)}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-muted-foreground">Discount</span>
+                      <span className="tabular-nums">
+                        {discount > 0 ? `−${formatGhs(discount)}` : formatGhs(0)}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-3 border-t border-border/60 pt-1 font-medium">
+                      <span>Invoice total</span>
+                      <span className="tabular-nums">{formatGhs(Math.max(0, gross - discount))}</span>
+                    </div>
+                  </div>
+                )
+              })()}
             </div>
           )}
 

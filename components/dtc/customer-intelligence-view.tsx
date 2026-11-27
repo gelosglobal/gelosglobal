@@ -15,6 +15,7 @@ import {
   ShoppingCart,
   SlidersHorizontal,
   Trash2,
+  TrendingUp,
   Users,
   Wallet,
 } from 'lucide-react'
@@ -57,6 +58,8 @@ import { resolveDtcCustomerIntelLedgerOrderedAtIso } from '@/lib/dtc-customer-in
 import { DtcOrderCustomerField, type DtcOrderCustomerSearchHit } from '@/components/dtc/dtc-order-customer-field'
 import {
   applyInventoryPick,
+  draftLineDiscountInvalid,
+  draftLineMoney,
   DtcOrderLineItemFields,
   emptyDraftItem,
   INV_PICK_CUSTOM,
@@ -85,6 +88,7 @@ export type CustomerIntelLedgerRow = {
     name: string
     qty: number
     unitPrice: number
+    discountGhs?: number
   }>
   /**
    * When this row mirrors `dtc_orders` (deduped ledger + engine merge), the Mongo `_id` of the
@@ -196,6 +200,7 @@ type OrdersEngineOrderRow = {
     name: string
     qty: number
     unitPrice?: number
+    discountGhs?: number
   }>
   totalAmount?: number
   status?: string
@@ -273,6 +278,49 @@ function rangePresetLabel(preset: RangePreset): string {
     default:
       return 'All time'
   }
+}
+
+function rowIsReturned(row: {
+  deliveryStatus?: string
+  remarks?: string
+  additionalRemarks?: string
+}): boolean {
+  const hit = (s: string) => {
+    const t = s.trim().toLowerCase()
+    return t.includes('returned') || t.includes('return')
+  }
+  return (
+    hit(String(row.deliveryStatus ?? '')) ||
+    hit(String(row.remarks ?? '')) ||
+    hit(String(row.additionalRemarks ?? ''))
+  )
+}
+
+function orderCollectedGhs(row: CustomerIntelLedgerRow): number {
+  // Rows built only from dtc_orders copy the bill into Total Collected. That is not money received.
+  if (row.id.startsWith('order:')) return 0
+  const total = Number(row.totalCollectedGhs) || 0
+  if (total > 0) return total
+  return (
+    (Number(row.cashCollectedGhs) || 0) +
+    (Number(row.momoCollectedGhs) || 0) +
+    (Number(row.paystackCollectedGhs) || 0)
+  )
+}
+
+function unitCostGhs(
+  line: { sku?: string; inventoryItemId?: string; name: string },
+  byId: Map<string, number>,
+  bySku: Map<string, number>,
+  byName: Map<string, number>,
+): number | null {
+  const id = line.inventoryItemId?.trim()
+  if (id && byId.has(id)) return byId.get(id) ?? null
+  const sku = line.sku?.trim().toUpperCase()
+  if (sku && bySku.has(sku)) return bySku.get(sku) ?? null
+  const name = line.name.trim().toLowerCase()
+  if (name && byName.has(name)) return byName.get(name) ?? null
+  return null
 }
 
 function OrdersEngineKpiCard({
@@ -446,7 +494,6 @@ export function CustomerIntelligenceView({
     deliveryStatus: DELIVERY_STATUS_NONE,
     remarks: '',
     additionalRemarks: '',
-    discountGhs: '',
     items: [emptyDraftItem()],
   })
 
@@ -467,25 +514,25 @@ export function CustomerIntelligenceView({
       toast.error('Enter a customer name')
       return
     }
-    const itemsPayload = newOrderForm.items
-      .map((it) => {
-        const invId = inventoryItemIdForOrderPayload(it)
-        return {
+    if (newOrderForm.items.some((it) => draftLineDiscountInvalid(it))) {
+      toast.error('Enter a valid discount on each line')
+      return
+    }
+    const itemsPayload = newOrderForm.items.flatMap((it) => {
+      const money = draftLineMoney(it)
+      if (!money || money.unitPrice <= 0 || !it.name.trim()) return []
+      const invId = inventoryItemIdForOrderPayload(it)
+      return [
+        {
           ...(it.sku.trim() ? { sku: it.sku.trim() } : {}),
           ...(invId ? { inventoryItemId: invId } : {}),
           name: it.name.trim(),
-          qty: Number.parseInt(it.qty, 10),
-          unitPrice: Number.parseFloat(it.unitPrice),
-        }
-      })
-      .filter(
-        (it) =>
-          it.name &&
-          Number.isFinite(it.qty) &&
-          it.qty > 0 &&
-          Number.isFinite(it.unitPrice) &&
-          it.unitPrice > 0,
-      )
+          qty: money.qty,
+          unitPrice: money.unitPrice,
+          ...(money.discount > 0 ? { discountGhs: money.discount } : {}),
+        },
+      ]
+    })
 
     if (itemsPayload.length === 0) {
       toast.error('Add at least one line item with quantity and a unit price greater than 0')
@@ -503,21 +550,8 @@ export function CustomerIntelligenceView({
       .filter(Boolean)
       .join(', ')
 
-    const computedSubtotal = newOrderForm.items.reduce((sum, it) => {
-      const q = Number.parseInt(it.qty, 10)
-      const u = Number.parseFloat(it.unitPrice)
-      if (!Number.isFinite(q) || q <= 0) return sum
-      if (!Number.isFinite(u) || u < 0) return sum
-      return sum + q * u
-    }, 0)
-
-    const discountRaw =
-      newOrderForm.discountGhs.trim() === '' ? 0 : Number(newOrderForm.discountGhs)
-    if (!Number.isFinite(discountRaw) || discountRaw < 0) {
-      toast.error('Enter a valid discount amount')
-      return
-    }
-    const discountGhs = Math.max(0, Math.min(computedSubtotal, discountRaw))
+    const computedSubtotal = itemsPayload.reduce((sum, it) => sum + it.qty * it.unitPrice, 0)
+    const discountGhs = itemsPayload.reduce((sum, it) => sum + (it.discountGhs ?? 0), 0)
     const computedTotal = Math.max(0, computedSubtotal - discountGhs)
 
     const dateYmd = newOrderForm.date.trim()
@@ -628,7 +662,6 @@ export function CustomerIntelligenceView({
         deliveryStatus: DELIVERY_STATUS_NONE,
         remarks: '',
         additionalRemarks: '',
-        discountGhs: '',
         items: [emptyDraftItem()],
       })
       await load()
@@ -715,6 +748,14 @@ export function CustomerIntelligenceView({
                     name: String(it.name ?? ''),
                     qty: Number(it.qty ?? 0) || 0,
                     unitPrice: Number((it as { unitPrice?: number }).unitPrice ?? 0) || 0,
+                    ...(() => {
+                      const qty = Number(it.qty ?? 0) || 0
+                      const unitPrice = Number((it as { unitPrice?: number }).unitPrice ?? 0) || 0
+                      const raw = Number((it as { discountGhs?: number }).discountGhs)
+                      const gross = qty * unitPrice
+                      if (!Number.isFinite(raw) || raw <= 0 || gross <= 0) return {}
+                      return { discountGhs: Math.min(gross, raw) }
+                    })(),
                   }
                 })
               : undefined
@@ -742,6 +783,14 @@ export function CustomerIntelligenceView({
                 name: String(it.name ?? ''),
                 qty: Number(it.qty ?? 0) || 0,
                 unitPrice: Number((it as { unitPrice?: number }).unitPrice ?? 0) || 0,
+                ...(() => {
+                  const qty = Number(it.qty ?? 0) || 0
+                  const unitPrice = Number((it as { unitPrice?: number }).unitPrice ?? 0) || 0
+                  const raw = Number((it as { discountGhs?: number }).discountGhs)
+                  const gross = qty * unitPrice
+                  if (!Number.isFinite(raw) || raw <= 0 || gross <= 0) return {}
+                  return { discountGhs: Math.min(gross, raw) }
+                })(),
               }
             }),
             customerName: o.customer ?? '',
@@ -981,21 +1030,64 @@ export function CustomerIntelligenceView({
       }),
     )
     const totalOrders = rowsForCards.length
-    const totalBilled = rowsForCards.reduce((s, r) => s + (Number(r.amountToCollectGhs ?? 0) || 0), 0)
-    const totalCollected = rowsForCards.reduce((s, r) => s + (Number(r.totalCollectedGhs ?? 0) || 0), 0)
-    const isReturnedish = (s: string) => {
-      const t = s.trim().toLowerCase()
-      return t.includes('returned') || t.includes('return')
-    }
-    const returnedCount = rowsForCards.reduce((s, r) => {
-      const hit =
-        isReturnedish(String(r.deliveryStatus ?? '')) ||
-        isReturnedish(String(r.remarks ?? '')) ||
-        isReturnedish(String(r.additionalRemarks ?? ''))
-      return s + (hit ? 1 : 0)
-    }, 0)
+    const activeRows = rowsForCards.filter((r) => !rowIsReturned(r))
+    const totalBilled = activeRows.reduce((s, r) => s + (Number(r.amountToCollectGhs ?? 0) || 0), 0)
+    const totalCollected = activeRows.reduce((s, r) => s + (Number(r.totalCollectedGhs ?? 0) || 0), 0)
+    const returnedCount = rowsForCards.length - activeRows.length
     const outstandingGhs = Math.max(0, totalBilled - totalCollected)
     const collectionRatePct = totalBilled > 0 ? (totalCollected / totalBilled) * 100 : null
+
+    const costById = new Map<string, number>()
+    const costBySku = new Map<string, number>()
+    const costByName = new Map<string, number>()
+    for (const item of inventoryPickerRows) {
+      if (item.costGhs == null) continue
+      costById.set(item.id, item.costGhs)
+      costBySku.set(item.sku.trim().toUpperCase(), item.costGhs)
+      costByName.set(item.name.trim().toLowerCase(), item.costGhs)
+    }
+    let profitGhs = 0
+    let ordersWithoutProducts = 0
+    let uncostedLines = 0
+    for (const row of rowsForCards) {
+      if (rowIsReturned(row)) continue
+      const collected = orderCollectedGhs(row)
+      // No money received: do not subtract product cost. That was pulling profit down.
+      if (collected <= 0) continue
+      const lines = row.items ?? []
+      if (lines.length === 0) {
+        ordersWithoutProducts += 1
+        continue
+      }
+      let revenue = 0
+      let knownRevenue = 0
+      let knownQty = 0
+      let totalQty = 0
+      let knownCost = 0
+      for (const line of lines) {
+        const qty = Number(line.qty) || 0
+        if (qty <= 0) continue
+        const gross = qty * (Number(line.unitPrice) || 0)
+        const rawDiscount = Number(line.discountGhs) || 0
+        const lineDiscount = rawDiscount > 0 ? Math.min(gross, rawDiscount) : 0
+        const lineRevenue = Math.max(0, gross - lineDiscount)
+        revenue += lineRevenue
+        totalQty += qty
+        const cost = unitCostGhs(line, costById, costBySku, costByName)
+        if (cost == null) {
+          uncostedLines += 1
+          continue
+        }
+        knownRevenue += lineRevenue
+        knownQty += qty
+        knownCost += qty * cost
+      }
+      if (knownQty === 0) continue
+      const share =
+        revenue > 0 ? knownRevenue / revenue : totalQty > 0 ? knownQty / totalQty : 1
+      profitGhs += collected * share - knownCost
+    }
+
     return {
       uniqueCustomers: uniqueCustomerKeys.size,
       totalOrders,
@@ -1004,8 +1096,11 @@ export function CustomerIntelligenceView({
       returnedCount,
       outstandingGhs,
       collectionRatePct,
+      profitGhs,
+      ordersWithoutProducts,
+      uncostedLines,
     }
-  }, [ledgerRows, mode, rangeFrom, rangePreset, rangeTo])
+  }, [inventoryPickerRows, ledgerRows, mode, rangeFrom, rangePreset, rangeTo])
 
   function handleExport() {
     if (ledgerRows.length === 0) {
@@ -1274,6 +1369,10 @@ export function CustomerIntelligenceView({
                 name: String(it.name ?? ''),
                 qty: String(it.qty ?? 1),
                 unitPrice: String(it.unitPrice ?? ''),
+                discountGhs:
+                  Number((it as { discountGhs?: number }).discountGhs) > 0
+                    ? String((it as { discountGhs?: number }).discountGhs)
+                    : '',
                 ...(idFromOrder && /^[a-f\d]{24}$/i.test(idFromOrder)
                   ? { inventoryItemId: idFromOrder }
                   : {}),
@@ -1292,28 +1391,28 @@ export function CustomerIntelligenceView({
       toast.error('Enter a customer name')
       return
     }
+    if (editForm.items.some((it) => draftLineDiscountInvalid(it))) {
+      toast.error('Enter a valid discount on each line')
+      return
+    }
     setEditingRow(true)
     try {
       const computedItemsOrdered = draftItemsToItemsOrdered(editForm.items)
-      const items = editForm.items
-        .map((it) => {
-          const invId = inventoryItemIdForOrderPayload(it)
-          return {
+      const items = editForm.items.flatMap((it) => {
+        const money = draftLineMoney(it)
+        if (!money || !it.name.trim()) return []
+        const invId = inventoryItemIdForOrderPayload(it)
+        return [
+          {
             ...(it.sku.trim() ? { sku: it.sku.trim() } : {}),
             ...(invId ? { inventoryItemId: invId } : {}),
             name: it.name.trim(),
-            qty: Number.parseInt(it.qty, 10),
-            unitPrice: Number.parseFloat(it.unitPrice),
-          }
-        })
-        .filter(
-          (it) =>
-            it.name &&
-            Number.isFinite(it.qty) &&
-            it.qty > 0 &&
-            Number.isFinite(it.unitPrice) &&
-            it.unitPrice >= 0,
-        )
+            qty: money.qty,
+            unitPrice: money.unitPrice,
+            ...(money.discount > 0 ? { discountGhs: money.discount } : {}),
+          },
+        ]
+      })
 
       const isLegacyOrder = editRow.id.startsWith('order:')
       const legacyId = isLegacyOrder ? editRow.id.slice('order:'.length) : ''
@@ -1343,6 +1442,7 @@ export function CustomerIntelligenceView({
       }
       if (hasStructuredItems) {
         orderPatchBody.items = items
+        orderPatchBody.discountGhs = items.reduce((sum, it) => sum + (it.discountGhs ?? 0), 0)
       }
 
       const ledgerPatchBody: Record<string, unknown> = {
@@ -1654,46 +1754,23 @@ export function CustomerIntelligenceView({
                                 }))
                               }
                               disableRemove={newOrderForm.items.length === 1}
+                              showLineDiscount
                             />
                           ))}
                         </div>
                         {(() => {
                           const subtotal = newOrderForm.items.reduce((sum, it) => {
-                            const q = Number.parseInt(it.qty, 10)
-                            const u = Number.parseFloat(it.unitPrice)
-                            if (!Number.isFinite(q) || q <= 0) return sum
-                            if (!Number.isFinite(u) || u < 0) return sum
-                            return sum + q * u
+                            const money = draftLineMoney(it)
+                            return money ? sum + money.gross : sum
                           }, 0)
-                          const discountRaw =
-                            newOrderForm.discountGhs.trim() === ''
-                              ? 0
-                              : Number(newOrderForm.discountGhs)
-                          const discount =
-                            Number.isFinite(discountRaw) && discountRaw > 0
-                              ? Math.max(0, Math.min(subtotal, discountRaw))
-                              : 0
+                          const discount = newOrderForm.items.reduce((sum, it) => {
+                            const money = draftLineMoney(it)
+                            return money ? sum + money.discount : sum
+                          }, 0)
                           const total = Math.max(0, subtotal - discount)
                           return (
-                            <div className="grid gap-3 rounded-lg border border-border/60 bg-muted/30 p-3 sm:grid-cols-2">
-                              <div className="space-y-2">
-                                <Label htmlFor="oe-add-discount">Discount (GHC)</Label>
-                                <Input
-                                  id="oe-add-discount"
-                                  type="number"
-                                  min={0}
-                                  step="0.01"
-                                  value={newOrderForm.discountGhs}
-                                  onChange={(e) =>
-                                    setNewOrderForm((f) => ({
-                                      ...f,
-                                      discountGhs: e.target.value,
-                                    }))
-                                  }
-                                  placeholder="0.00"
-                                />
-                              </div>
-                              <div className="flex flex-col justify-end gap-1 text-sm">
+                            <div className="rounded-lg border border-border/60 bg-muted/30 p-3">
+                              <div className="ml-auto flex w-full max-w-xs flex-col gap-1 text-sm">
                                 <div className="flex items-center justify-between gap-3">
                                   <span className="text-muted-foreground">Subtotal</span>
                                   <span className="tabular-nums">{formatGhs(subtotal)}</span>
@@ -1781,7 +1858,7 @@ export function CustomerIntelligenceView({
       <div className="flex-1 space-y-6 p-4 sm:p-6 lg:p-8">
         {mode === 'orders-engine' ? (
           <>
-            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
               <OrdersEngineKpiCard
                 label="Total orders"
                 value={loading ? '—' : ordersEngineCards.totalOrders.toLocaleString()}
@@ -1797,7 +1874,7 @@ export function CustomerIntelligenceView({
               <OrdersEngineKpiCard
                 label="Total billed"
                 value={loading ? '—' : formatGhs(ordersEngineCards.totalBilled)}
-                subtitle="Sum of amount to collect"
+                subtitle="Excludes returned"
                 icon={Banknote}
                 iconWrapClass="bg-cyan-500/10"
                 iconClass="text-cyan-600 dark:text-cyan-400"
@@ -1807,12 +1884,28 @@ export function CustomerIntelligenceView({
                 value={loading ? '—' : formatGhs(ordersEngineCards.totalCollected)}
                 subtitle={
                   loading || ordersEngineCards.collectionRatePct === null
-                    ? 'Sum of total collected'
+                    ? 'Excludes returned'
                     : `${ordersEngineCards.collectionRatePct.toFixed(1)}% of billed`
                 }
                 icon={Wallet}
                 iconWrapClass="bg-sky-500/10"
                 iconClass="text-sky-600 dark:text-sky-400"
+              />
+              <OrdersEngineKpiCard
+                label="Profit"
+                value={loading ? '—' : formatGhs(ordersEngineCards.profitGhs)}
+                subtitle={
+                  loading
+                    ? 'Collected − cost'
+                    : ordersEngineCards.ordersWithoutProducts > 0
+                      ? `${ordersEngineCards.ordersWithoutProducts.toLocaleString()} orders have no products`
+                      : ordersEngineCards.uncostedLines > 0
+                        ? `${ordersEngineCards.uncostedLines} line${ordersEngineCards.uncostedLines === 1 ? '' : 's'} have no cost`
+                        : 'Collected − cost'
+                }
+                icon={TrendingUp}
+                iconWrapClass="bg-emerald-500/10"
+                iconClass="text-emerald-600 dark:text-emerald-400"
               />
               <OrdersEngineKpiCard
                 label="Returned"
@@ -2420,6 +2513,7 @@ export function CustomerIntelligenceView({
                           }))
                         }
                         disableRemove={editForm.items.length === 1}
+                        showLineDiscount
                       />
                     ))}
                   </div>
