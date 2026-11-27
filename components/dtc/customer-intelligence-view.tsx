@@ -354,19 +354,41 @@ function OrdersEngineKpiCard({
   )
 }
 
-function computeRangeTs(preset: RangePreset, fromYmd: string, toYmd: string) {
-  const now = new Date()
-  if (preset === 'all') return { fromTs: null as number | null, toTs: null as number | null }
+type CalendarRange = { fromYmd: string | null; toYmd: string | null }
+
+function isCalendarYmd(v: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(v)
+}
+
+/** Calendar day in the browser zone. Ghana is GMT, so this matches the date stored on the order. */
+function calendarYmd(d: Date): string {
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
+
+/**
+ * Inclusive calendar dates, the same YYYY-MM-DD shown in the Date column.
+ * Presets cover whole days, including today, instead of stopping at the current clock time.
+ * One custom date means that day only. Two dates are swapped if they are reversed.
+ */
+function computeRangeYmd(preset: RangePreset, fromInput: string, toInput: string): CalendarRange {
+  if (preset === 'all') return { fromYmd: null, toYmd: null }
   if (preset === 'custom') {
-    const fromTs = fromYmd ? new Date(`${fromYmd}T00:00:00.000Z`).getTime() : null
-    const toTs = toYmd ? new Date(`${toYmd}T23:59:59.999Z`).getTime() : null
-    return {
-      fromTs: Number.isFinite(fromTs as number) ? (fromTs as number) : null,
-      toTs: Number.isFinite(toTs as number) ? (toTs as number) : null,
+    let fromYmd = isCalendarYmd(fromInput) ? fromInput : null
+    let toYmd = isCalendarYmd(toInput) ? toInput : null
+    if (fromYmd && toYmd && fromYmd > toYmd) {
+      const swap = fromYmd
+      fromYmd = toYmd
+      toYmd = swap
     }
+    if (fromYmd && !toYmd) toYmd = fromYmd
+    if (toYmd && !fromYmd) fromYmd = toYmd
+    return { fromYmd, toYmd }
   }
-  const end = now.getTime()
-  const startDate =
+  const now = new Date()
+  const start =
     preset === '7d'
       ? subDays(now, 7)
       : preset === '1m'
@@ -376,7 +398,23 @@ function computeRangeTs(preset: RangePreset, fromYmd: string, toYmd: string) {
           : preset === '6m'
             ? subMonths(now, 6)
             : subMonths(now, 12)
-  return { fromTs: startDate.getTime(), toTs: end }
+  return { fromYmd: calendarYmd(start), toYmd: calendarYmd(now) }
+}
+
+function calendarYmdInRange(ymd: string, range: CalendarRange): boolean {
+  if (!range.fromYmd && !range.toYmd) return true
+  if (!isCalendarYmd(ymd)) return false
+  if (range.fromYmd && ymd < range.fromYmd) return false
+  if (range.toYmd && ymd > range.toYmd) return false
+  return true
+}
+
+function describeActiveRange(preset: RangePreset, fromInput: string, toInput: string): string {
+  const label = rangePresetLabel(preset)
+  const range = computeRangeYmd(preset, fromInput, toInput)
+  if (!range.fromYmd || !range.toYmd) return label
+  if (range.fromYmd === range.toYmd) return `${label} · ${fmtTableDate(range.fromYmd)}`
+  return `${label} · ${fmtTableDate(range.fromYmd)} – ${fmtTableDate(range.toYmd)}`
 }
 
 export function CustomerIntelligenceView({
@@ -858,7 +896,7 @@ export function CustomerIntelligenceView({
 
   const displayRows = useMemo(() => {
     const q = query.trim().toLowerCase()
-    const { fromTs, toTs } = computeRangeTs(rangePreset, rangeFrom, rangeTo)
+    const range = computeRangeYmd(rangePreset, rangeFrom, rangeTo)
     const base = ledgerRows.filter((r) => {
       const okSearch = !q
         ? true
@@ -877,13 +915,7 @@ export function CustomerIntelligenceView({
             .toLowerCase()
             .includes(q)
       if (!okSearch) return false
-
-      if (!fromTs && !toTs) return true
-      const t = ledgerRowUtcMs(r)
-      if (!Number.isFinite(t)) return false
-      if (fromTs != null && t < fromTs) return false
-      if (toTs != null && t > toTs) return false
-      return true
+      return calendarYmdInRange(ledgerRowDateYmd(r), range)
     })
 
     base.sort((a, b) => {
@@ -924,7 +956,7 @@ export function CustomerIntelligenceView({
 
   const displayCustomers = useMemo(() => {
     const q = query.trim().toLowerCase()
-    const { fromTs, toTs } = computeRangeTs(rangePreset, rangeFrom, rangeTo)
+    const range = computeRangeYmd(rangePreset, rangeFrom, rangeTo)
 
     const ymdToMs = (ymd: string) => {
       const v = String(ymd ?? '').trim()
@@ -947,13 +979,7 @@ export function CustomerIntelligenceView({
             .toLowerCase()
             .includes(q)
       if (!okSearch) return false
-
-      if (!fromTs && !toTs) return true
-      const t = ymdToMs(c.lastOrderDate)
-      if (!Number.isFinite(t)) return false
-      if (fromTs != null && t < fromTs) return false
-      if (toTs != null && t > toTs) return false
-      return true
+      return calendarYmdInRange(String(c.lastOrderDate ?? '').slice(0, 10), range)
     })
 
     base.sort((a, b) => {
@@ -1010,17 +1036,11 @@ export function CustomerIntelligenceView({
   }, [displayCustomers])
 
   const ordersEngineCards = useMemo(() => {
-    const { fromTs, toTs } = computeRangeTs(rangePreset, rangeFrom, rangeTo)
+    const range = computeRangeYmd(rangePreset, rangeFrom, rangeTo)
     const rowsForCards =
-      mode !== 'orders-engine' || (!fromTs && !toTs)
+      mode !== 'orders-engine' || (!range.fromYmd && !range.toYmd)
         ? ledgerRows
-        : ledgerRows.filter((r) => {
-            const t = ledgerRowUtcMs(r)
-            if (!Number.isFinite(t)) return false
-            if (fromTs != null && t < fromTs) return false
-            if (toTs != null && t > toTs) return false
-            return true
-          })
+        : ledgerRows.filter((r) => calendarYmdInRange(ledgerRowDateYmd(r), range))
 
     const normalizePhone = (p: string) => p.replace(/[^\d+]/g, '').trim()
     const uniqueCustomerKeys = new Set(
@@ -1107,7 +1127,8 @@ export function CustomerIntelligenceView({
   }, [inventoryPickerRows, ledgerRows, mode, rangeFrom, rangePreset, rangeTo])
 
   function handleExport() {
-    if (ledgerRows.length === 0) {
+    const exportRows = mode === 'orders-engine' ? displayRows : ledgerRows
+    if (exportRows.length === 0) {
       toast.message('No rows to export yet')
       return
     }
@@ -1131,7 +1152,7 @@ export function CustomerIntelligenceView({
     ]
     const lines = [
       header.join(','),
-      ...ledgerRows.map((r, i) =>
+      ...exportRows.map((r, i) =>
         [
           i + 1,
           ledgerRowDateYmd(r),
@@ -1163,7 +1184,8 @@ export function CustomerIntelligenceView({
   }
 
   function handleExportExcel() {
-    if (ledgerRows.length === 0) {
+    const exportRows = mode === 'orders-engine' ? displayRows : ledgerRows
+    if (exportRows.length === 0) {
       toast.message('No rows to export yet')
       return
     }
@@ -1171,7 +1193,7 @@ export function CustomerIntelligenceView({
     const wb = XLSX.utils.book_new()
 
     const sheet = XLSX.utils.json_to_sheet(
-      ledgerRows.map((r, i) => ({
+      exportRows.map((r, i) => ({
         '#': i + 1,
         Date: ledgerRowDateYmd(r),
         'Order #': r.orderNumber,
@@ -1924,10 +1946,7 @@ export function CustomerIntelligenceView({
                 <div>
                   <p className="text-sm font-semibold text-foreground">Collection progress</p>
                   <p className="text-xs text-muted-foreground">
-                    {rangePresetLabel(rangePreset)}
-                    {rangePreset === 'custom' && rangeFrom && rangeTo
-                      ? ` · ${rangeFrom} → ${rangeTo}`
-                      : ''}
+                    {describeActiveRange(rangePreset, rangeFrom, rangeTo)}
                   </p>
                 </div>
                 <p className="text-xl font-bold tabular-nums text-foreground">
