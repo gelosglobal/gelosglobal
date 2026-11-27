@@ -1031,11 +1031,14 @@ export function CustomerIntelligenceView({
     )
     const totalOrders = rowsForCards.length
     const activeRows = rowsForCards.filter((r) => !rowIsReturned(r))
+    const recordedCollectedGhs = (r: (typeof rowsForCards)[number]) =>
+      r.id.startsWith('order:') ? 0 : Number(r.totalCollectedGhs) || 0
     const totalBilled = activeRows.reduce((s, r) => s + (Number(r.amountToCollectGhs ?? 0) || 0), 0)
-    const totalCollected = activeRows.reduce((s, r) => s + (Number(r.totalCollectedGhs ?? 0) || 0), 0)
+    const totalCollected = rowsForCards.reduce((s, r) => s + recordedCollectedGhs(r), 0)
+    const totalEarnings = activeRows.reduce((s, r) => s + recordedCollectedGhs(r), 0)
     const returnedCount = rowsForCards.length - activeRows.length
-    const outstandingGhs = Math.max(0, totalBilled - totalCollected)
-    const collectionRatePct = totalBilled > 0 ? (totalCollected / totalBilled) * 100 : null
+    const outstandingGhs = Math.max(0, totalBilled - totalEarnings)
+    const collectionRatePct = totalBilled > 0 ? (totalEarnings / totalBilled) * 100 : null
 
     const costById = new Map<string, number>()
     const costBySku = new Map<string, number>()
@@ -1093,6 +1096,7 @@ export function CustomerIntelligenceView({
       totalOrders,
       totalBilled,
       totalCollected,
+      totalEarnings,
       returnedCount,
       outstandingGhs,
       collectionRatePct,
@@ -1872,24 +1876,20 @@ export function CustomerIntelligenceView({
                 iconClass="text-teal-600 dark:text-teal-400"
               />
               <OrdersEngineKpiCard
-                label="Total billed"
-                value={loading ? '—' : formatGhs(ordersEngineCards.totalBilled)}
-                subtitle="Excludes returned"
-                icon={Banknote}
-                iconWrapClass="bg-cyan-500/10"
-                iconClass="text-cyan-600 dark:text-cyan-400"
-              />
-              <OrdersEngineKpiCard
                 label="Total collected"
                 value={loading ? '—' : formatGhs(ordersEngineCards.totalCollected)}
-                subtitle={
-                  loading || ordersEngineCards.collectionRatePct === null
-                    ? 'Excludes returned'
-                    : `${ordersEngineCards.collectionRatePct.toFixed(1)}% of billed`
-                }
+                subtitle="Includes returned"
                 icon={Wallet}
                 iconWrapClass="bg-sky-500/10"
                 iconClass="text-sky-600 dark:text-sky-400"
+              />
+              <OrdersEngineKpiCard
+                label="Total earnings"
+                value={loading ? '—' : formatGhs(ordersEngineCards.totalEarnings)}
+                subtitle="Collected − returns"
+                icon={Banknote}
+                iconWrapClass="bg-cyan-500/10"
+                iconClass="text-cyan-600 dark:text-cyan-400"
               />
               <OrdersEngineKpiCard
                 label="Profit"
